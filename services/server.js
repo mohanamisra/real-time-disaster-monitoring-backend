@@ -301,10 +301,38 @@ const selectReliefJobs = (jobs, today = isoDate(new Date())) => {
     return [...india, ...humanitarian].slice(0, MAX_JOBS);
 };
 
-const fetchUnCareersJobs = async () => {
-    const { data } = await http.get(UN_CAREERS_FEED_URL, { timeout: 20000, responseType: 'text' });
-    return parseUnCareersFeed(data);
+// Some sites reject requests that announce themselves as a script, so the feed
+// is requested the way a browser or feed reader would. One retry covers
+// transient network failures.
+const UN_CAREERS_REQUEST = {
+    timeout: 30000,
+    responseType: 'text',
+    headers: {
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36',
+        Accept: 'application/rss+xml, application/xml;q=0.9, text/xml;q=0.8, */*;q=0.5',
+        'Accept-Language': 'en-US,en;q=0.9',
+    },
 };
+
+const fetchUnCareersJobs = async () => {
+    let lastError;
+    for (let attempt = 1; attempt <= 2; attempt++) {
+        try {
+            const { data } = await http.get(UN_CAREERS_FEED_URL, UN_CAREERS_REQUEST);
+            const jobs = parseUnCareersFeed(data);
+            if (jobs.length === 0) {
+                throw new Error(`feed contained no job items (starts with: ${String(data).slice(0, 80).replace(/\s+/g, ' ')})`);
+            }
+            return jobs;
+        } catch (error) {
+            lastError = error;
+        }
+    }
+    throw lastError;
+};
+
+// The last successful job list, served if the feed is temporarily unreachable.
+let lastGoodJobs = null;
 
 // ---------------------------------------------------------------------------
 // Routes
@@ -398,11 +426,16 @@ app.get('/jobs', route(async (req, res) => {
         try {
             allJobs = await fetchUnCareersJobs();
         } catch (error) {
+            if (lastGoodJobs) {
+                console.warn('UN Careers feed failed, serving the last good list:', describeUpstreamError(error));
+                return lastGoodJobs;
+            }
             throw new HttpError(502, `UN Careers feed request failed (${describeUpstreamError(error)})`);
         }
-        return selectReliefJobs(allJobs).map(({ id, title, source, location, closing, url, inIndia }) => ({
+        lastGoodJobs = selectReliefJobs(allJobs).map(({ id, title, source, location, closing, url, inIndia }) => ({
             id, title, source, location, closing, url, inIndia,
         }));
+        return lastGoodJobs;
     });
     res.json(jobs);
 }));
@@ -422,10 +455,7 @@ app.get('/health', route(async (req, res) => {
         check(() => openWeatherCurrent(28.61, 77.21)),
         check(() => openMeteoCurrent(28.61, 77.21)),
         check(() => fetchGdacsIndiaEvents(new Date(now - 30 * DAY_MS), new Date(now))),
-        check(async () => {
-            const jobs = await fetchUnCareersJobs();
-            if (jobs.length === 0) throw new Error('feed parsed but contained no jobs');
-        }),
+        check(() => fetchUnCareersJobs()),
     ]);
     res.json({
         status: 'up',
