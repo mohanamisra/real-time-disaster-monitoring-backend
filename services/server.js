@@ -2,15 +2,12 @@ import express from 'express';
 import axios from 'axios';
 import cors from 'cors';
 import dotenv from 'dotenv';
+import * as cheerio from 'cheerio';
 
 dotenv.config();
 
 const PORT = process.env.PORT || 3000;
 const OPENWEATHER_API_KEY = process.env.OPENWEATHER_API_KEY;
-const RELIEFWEB_APPNAME = process.env.RELIEFWEB_APPNAME;
-
-const RELIEFWEB_BASE_URL = 'https://api.reliefweb.int/v2';
-const RELIEFWEB_INDIA_COUNTRY_ID = 119;
 
 // Every upstream call gets a timeout so a slow provider can't hang a request forever.
 const http = axios.create({ timeout: 10000 });
@@ -187,33 +184,127 @@ const openMeteoElevation = async (lat, long) => {
 };
 
 // ---------------------------------------------------------------------------
-// ReliefWeb (API v2 — v1 was retired and now returns HTTP 410)
+// Disasters: GDACS, the Global Disaster Alert and Coordination System run by
+// the UN and the European Commission. Free and keyless. (ReliefWeb's API now
+// only serves pre-approved appnames, which take days to get.)
 // ---------------------------------------------------------------------------
 
-const reliefWebGet = async (endpoint, { query, limit = 10, profile = 'list', extra = {} } = {}) => {
-    if (!RELIEFWEB_APPNAME) {
-        throw new HttpError(503, 'RELIEFWEB_APPNAME is not set on the server. Request an approved appname at https://apidoc.reliefweb.int/ and add it as an environment variable.');
+const GDACS_SEARCH_URL = 'https://www.gdacs.org/gdacsapi/api/events/geteventlist/SEARCH';
+// Earthquake, tropical cyclone, flood, volcano, drought, wildfire.
+const GDACS_EVENT_TYPES = 'EQ;TC;FL;VO;DR;WF';
+const GDACS_EVENT_TYPE_NAMES = {
+    EQ: 'Earthquake', TC: 'Tropical Cyclone', FL: 'Flood', VO: 'Volcano', DR: 'Drought', WF: 'Wildfire',
+};
+const GDACS_PAGE_SIZE = 100;
+const GDACS_MAX_PAGES = 10;
+const DAY_MS = 24 * 60 * 60 * 1000;
+// GDACS sometimes leaves "iscurrent" set long after an event ends, so an event
+// only counts as active if it was also updated within this window.
+const ACTIVE_WINDOW_DAYS = 14;
+
+const isoDate = (date) => date.toISOString().slice(0, 10);
+
+const affectsIndia = (properties) =>
+    properties.iso3 === 'IND'
+    || (Array.isArray(properties.affectedcountries)
+        && properties.affectedcountries.some(country => country.iso3 === 'IND'))
+    || /\bIndia\b/.test(properties.country || '');
+
+// Returns one record per GDACS event affecting India between the two dates.
+// GDACS lists every update ("episode") of an event separately, so episodes are
+// merged and the most recent one is kept.
+const fetchGdacsIndiaEvents = async (fromDate, toDate) => {
+    const events = new Map();
+    for (let page = 1; page <= GDACS_MAX_PAGES; page++) {
+        const response = await http.get(GDACS_SEARCH_URL, {
+            params: {
+                eventlist: GDACS_EVENT_TYPES,
+                country: 'India',
+                fromdate: isoDate(fromDate),
+                todate: isoDate(toDate),
+                // Without this GDACS silently leaves out green (low-impact) alerts.
+                alertlevel: 'green;orange;red',
+                pagesize: GDACS_PAGE_SIZE,
+                pagenumber: page,
+            },
+        });
+        // GDACS answers "204 No Content" when nothing matches.
+        const features = Array.isArray(response.data?.features) ? response.data.features : [];
+        for (const feature of features) {
+            const properties = feature.properties || {};
+            if (!affectsIndia(properties)) continue;
+            const key = `${properties.eventtype}-${properties.eventid}`;
+            const existing = events.get(key);
+            if (!existing || new Date(properties.todate) > new Date(existing.todate)) {
+                events.set(key, properties);
+            }
+        }
+        if (features.length < GDACS_PAGE_SIZE) break;
     }
-    const params = new URLSearchParams({
-        appname: RELIEFWEB_APPNAME,
-        profile,
-        preset: 'latest',
-        limit: String(limit),
-        ...extra,
-    });
-    if (query) {
-        params.append('query[value]', query);
-        params.append('query[operator]', 'AND');
-    }
-    try {
-        const { data } = await http.get(`${RELIEFWEB_BASE_URL}/${endpoint}?${params.toString()}`);
-        return data;
-    } catch (error) {
-        throw new HttpError(502, `ReliefWeb ${endpoint} request failed (${describeUpstreamError(error)})`);
-    }
+    return [...events.values()];
 };
 
-const INDIA_QUERY = `country.id:${RELIEFWEB_INDIA_COUNTRY_ID}`;
+const isActive = (event, now) =>
+    String(event.iscurrent) === 'true' && new Date(event.todate).getTime() >= now - ACTIVE_WINDOW_DAYS * DAY_MS;
+
+// ---------------------------------------------------------------------------
+// Jobs: the official United Nations Careers RSS feed (careers.un.org/jobfeed).
+// Free and keyless. Each item's description holds "Label : value" lines such
+// as "Duty Station : NEW DELHI" separated by <br> tags.
+// ---------------------------------------------------------------------------
+
+const UN_CAREERS_FEED_URL = 'https://careers.un.org/jobfeed';
+const INDIAN_DUTY_STATIONS = /\b(INDIA|NEW DELHI|DELHI|MUMBAI|CHENNAI|KOLKATA|BENGALURU|BANGALORE|HYDERABAD|GUWAHATI|BHUBANESWAR|LUCKNOW|PATNA|JAIPUR|AHMEDABAD|PUNE|RAIPUR|BHOPAL|SRINAGAR)\b/i;
+const HUMANITARIAN_WORK = /humanitarian|disaster|emergenc|refugee|relief|OCHA/i;
+const MAX_JOBS = 25;
+
+const toTitleCase = (text) => text.toLowerCase().replace(/\b\w/g, letter => letter.toUpperCase());
+
+// "07/22/2026 23:59:59 PM (New York time)" -> "2026-07-22"
+const parseUsDate = (text) => {
+    const match = /(\d{2})\/(\d{2})\/(\d{4})/.exec(text || '');
+    return match ? `${match[3]}-${match[1]}-${match[2]}` : null;
+};
+
+const parseUnCareersFeed = (xml) => {
+    const $ = cheerio.load(xml, { xml: true });
+    return $('item').toArray().map(item => {
+        const $item = $(item);
+        const fields = {};
+        $item.find('description').text().split(/<br\s*\/?>/i).forEach(line => {
+            const text = line.replace(/<[^>]+>/g, '').trim();
+            const colon = text.indexOf(':');
+            if (colon > 0) {
+                fields[text.slice(0, colon).trim()] = text.slice(colon + 1).trim();
+            }
+        });
+        const link = $item.find('link').text().trim() || $item.find('guid').text().trim();
+        const dutyStation = fields['Duty Station'] || '';
+        return {
+            id: fields['Job ID'] || link,
+            title: $item.find('title').text().trim(),
+            source: fields['Department/Office'] || 'United Nations',
+            location: dutyStation ? toTitleCase(dutyStation) : 'Not specified',
+            closing: parseUsDate(fields.Deadline),
+            url: link,
+            inIndia: INDIAN_DUTY_STATIONS.test(dutyStation),
+            humanitarian: HUMANITARIAN_WORK.test(`${fields['Job Network'] || ''} ${fields['Job Family'] || ''} ${fields['Department/Office'] || ''}`),
+        };
+    }).filter(job => job.title && job.url);
+};
+
+// India-based openings first, then UN humanitarian openings elsewhere.
+const selectReliefJobs = (jobs, today = isoDate(new Date())) => {
+    const open = jobs.filter(job => !job.closing || job.closing >= today);
+    const india = open.filter(job => job.inIndia);
+    const humanitarian = open.filter(job => !job.inIndia && job.humanitarian);
+    return [...india, ...humanitarian].slice(0, MAX_JOBS);
+};
+
+const fetchUnCareersJobs = async () => {
+    const { data } = await http.get(UN_CAREERS_FEED_URL, { timeout: 20000, responseType: 'text' });
+    return parseUnCareersFeed(data);
+};
 
 // ---------------------------------------------------------------------------
 // Routes
@@ -273,29 +364,45 @@ app.get('/elevation', route(async (req, res) => {
 }));
 
 app.get('/disasters/summary', route(async (req, res) => {
-    const summary = await cached('disasters:summary', TEN_MINUTES, async () => {
-        const [all, ongoing] = await Promise.all([
-            reliefWebGet('disasters', { query: INDIA_QUERY, limit: 1 }),
-            reliefWebGet('disasters', { query: `${INDIA_QUERY} AND status:current`, limit: 1 }),
-        ]);
-        return { total: all.totalCount, ongoing: ongoing.totalCount };
+    const summary = await cached('disasters:summary', TEN_MINUTES * 3, async () => {
+        const now = Date.now();
+        const windowStart = new Date(now - 365 * DAY_MS);
+        let events;
+        try {
+            events = await fetchGdacsIndiaEvents(windowStart, new Date(now));
+        } catch (error) {
+            throw new HttpError(502, `GDACS request failed (${describeUpstreamError(error)})`);
+        }
+        const active = events
+            .filter(event => isActive(event, now))
+            .sort((a, b) => new Date(b.todate) - new Date(a.todate));
+        return {
+            total: events.length,
+            ongoing: active.length,
+            since: isoDate(windowStart),
+            ongoingEvents: active.map(event => ({
+                type: GDACS_EVENT_TYPE_NAMES[event.eventtype] || event.eventtype,
+                name: event.name,
+                alertLevel: event.alertlevel,
+                url: event.url?.report,
+            })),
+            source: 'GDACS',
+        };
     });
     res.json(summary);
 }));
 
 app.get('/jobs', route(async (req, res) => {
-    const jobs = await cached('jobs', TEN_MINUTES, async () => {
-        const data = await reliefWebGet('jobs', { query: INDIA_QUERY, limit: 30 });
-        return (data.data || []).map(job => {
-            const fields = job.fields || {};
-            return {
-                id: job.id,
-                title: fields.title,
-                source: fields.source?.[0]?.name || 'Unknown employer',
-                closing: fields.date?.closing || null,
-                url: fields.url,
-            };
-        }).filter(job => job.title && job.url);
+    const jobs = await cached('jobs', TEN_MINUTES * 3, async () => {
+        let allJobs;
+        try {
+            allJobs = await fetchUnCareersJobs();
+        } catch (error) {
+            throw new HttpError(502, `UN Careers feed request failed (${describeUpstreamError(error)})`);
+        }
+        return selectReliefJobs(allJobs).map(({ id, title, source, location, closing, url, inIndia }) => ({
+            id, title, source, location, closing, url, inIndia,
+        }));
     });
     res.json(jobs);
 }));
@@ -310,18 +417,20 @@ app.get('/health', route(async (req, res) => {
             return describeUpstreamError(error);
         }
     };
-    const [openweather, openMeteo, reliefweb] = await Promise.all([
+    const now = Date.now();
+    const [openweather, openMeteo, gdacs, unCareers] = await Promise.all([
         check(() => openWeatherCurrent(28.61, 77.21)),
         check(() => openMeteoCurrent(28.61, 77.21)),
-        check(() => reliefWebGet('disasters', { query: INDIA_QUERY, limit: 1 })),
+        check(() => fetchGdacsIndiaEvents(new Date(now - 30 * DAY_MS), new Date(now))),
+        check(async () => {
+            const jobs = await fetchUnCareersJobs();
+            if (jobs.length === 0) throw new Error('feed parsed but contained no jobs');
+        }),
     ]);
     res.json({
         status: 'up',
-        config: {
-            openweatherKeySet: Boolean(OPENWEATHER_API_KEY),
-            reliefwebAppnameSet: Boolean(RELIEFWEB_APPNAME),
-        },
-        upstreams: { openweather, openMeteo, reliefweb },
+        config: { openweatherKeySet: Boolean(OPENWEATHER_API_KEY) },
+        upstreams: { openweather, openMeteo, gdacs, unCareers },
     });
 }));
 
