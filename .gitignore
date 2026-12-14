@@ -1,0 +1,8 @@
+# Secrets: never commit real environment files. .env.example documents the variables.
+.env
+.env.*
+!.env.example
+
+# Dependencies and editor settings
+node_modules/
+.idea/
